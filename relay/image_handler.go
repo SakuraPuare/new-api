@@ -129,6 +129,9 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 			// xAI image edits are built from a multipart body we cannot safely
 			// retry or reshape, so any conversion failure is the client's.
 			if info.ChannelType == constant.ChannelTypeXai && info.RelayMode == relayconstant.RelayModeImagesEdits {
+				if common.IsRequestBodyTooLargeError(err) {
+					return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusRequestEntityTooLarge, types.ErrOptionWithSkipRetry())
+				}
 				return types.NewErrorWithStatusCode(err, types.ErrorCodeConvertRequestFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 			}
 			return newConvertRequestFailedError(c, info, err)
