@@ -400,3 +400,54 @@ func TestAutoDisableOfAScheduledPluginKeyBumpsChannelsOnFollowers(t *testing.T) 
 		})
 	}
 }
+
+func TestUpdateChannelStatusReEnablesKeyWhileChannelRemainsEnabled(t *testing.T) {
+	setupChannelStatusTest(t)
+
+	channel := Channel{
+		Name:   "multi-key-recovery",
+		Key:    "key-a\nkey-b",
+		Status: common.ChannelStatusEnabled,
+		ChannelInfo: ChannelInfo{
+			IsMultiKey:             true,
+			MultiKeySize:           2,
+			MultiKeyStatusList:     map[int]int{1: common.ChannelStatusAutoDisabled},
+			MultiKeyDisabledReason: map[int]string{1: "provider rejected key"},
+			MultiKeyDisabledTime:   map[int]int64{1: 1234},
+		},
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+
+	changed := UpdateChannelStatus(channel.Id, "key-b", common.ChannelStatusEnabled, "")
+	require.True(t, changed)
+
+	var stored Channel
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+	assert.NotContains(t, stored.ChannelInfo.MultiKeyStatusList, 1)
+	assert.NotContains(t, stored.ChannelInfo.MultiKeyDisabledReason, 1)
+	assert.NotContains(t, stored.ChannelInfo.MultiKeyDisabledTime, 1)
+}
+
+func TestUpdateChannelStatusReEnablesChannelWhenKeyAlreadyEnabled(t *testing.T) {
+	setupChannelStatusTest(t)
+
+	channel := Channel{
+		Name:   "multi-key-channel-recovery",
+		Key:    "key-a\nkey-b",
+		Status: common.ChannelStatusAutoDisabled,
+		ChannelInfo: ChannelInfo{
+			IsMultiKey:         true,
+			MultiKeySize:       2,
+			MultiKeyStatusList: map[int]int{},
+		},
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+
+	changed := UpdateChannelStatus(channel.Id, "key-a", common.ChannelStatusEnabled, "")
+	require.True(t, changed)
+
+	var stored Channel
+	require.NoError(t, DB.First(&stored, channel.Id).Error)
+	assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+}
