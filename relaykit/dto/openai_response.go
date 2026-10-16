@@ -131,6 +131,9 @@ type ToolCallResponse struct {
 	Type     any                     `json:"type"`
 	Function FunctionResponse        `json:"function"`
 	Custom   *CustomToolCallResponse `json:"custom,omitempty"`
+	// ExtraContent carries provider extensions the client must replay, such as
+	// a Gemini thought signature under google.thought_signature.
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
 }
 
 func (c ToolCallResponse) MarshalJSON() ([]byte, error) {
@@ -140,15 +143,17 @@ func (c ToolCallResponse) MarshalJSON() ([]byte, error) {
 		c.Function.Parameters == nil &&
 		c.Function.Arguments == "" {
 		return kitutil.Marshal(struct {
-			Index  *int                    `json:"index,omitempty"`
-			ID     string                  `json:"id,omitempty"`
-			Type   any                     `json:"type,omitempty"`
-			Custom *CustomToolCallResponse `json:"custom"`
+			Index        *int                    `json:"index,omitempty"`
+			ID           string                  `json:"id,omitempty"`
+			Type         any                     `json:"type,omitempty"`
+			Custom       *CustomToolCallResponse `json:"custom"`
+			ExtraContent json.RawMessage         `json:"extra_content,omitempty"`
 		}{
-			Index:  c.Index,
-			ID:     c.ID,
-			Type:   c.Type,
-			Custom: c.Custom,
+			Index:        c.Index,
+			ID:           c.ID,
+			Type:         c.Type,
+			Custom:       c.Custom,
+			ExtraContent: c.ExtraContent,
 		})
 	}
 	type Alias ToolCallResponse
