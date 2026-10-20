@@ -293,6 +293,29 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 	return relayconvert.StreamResponseGeminiChat2OpenAI(geminiResponse)
 }
 
+// maxGeminiEmptyResponseRetries bounds how many times an empty Gemini turn is
+// handed back to the retry policy before the request is failed outright.
+const maxGeminiEmptyResponseRetries = 2
+
+// hasClientVisibleDelta reports whether a converted chunk carries anything the
+// client can render. Gemini answers some turns with candidate frames that hold
+// no parts at all (MALFORMED_FUNCTION_CALL, OTHER, empty candidate), which
+// convert into content-less chunks.
+func hasClientVisibleDelta(response *dto.ChatCompletionsStreamResponse) bool {
+	if response == nil {
+		return false
+	}
+	for _, choice := range response.Choices {
+		if choice.Delta.GetContentString() != "" ||
+			choice.Delta.GetReasoningContent() != "" ||
+			len(choice.Delta.ToolCalls) > 0 ||
+			len(choice.Delta.Annotations) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func handleStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.ChatCompletionsStreamResponse) error {
 	streamData, err := common.Marshal(resp)
 	if err != nil {
@@ -416,6 +439,8 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	finishEmitted := false
 	toolCallIndexByChoice := make(map[int]map[string]int)
 	nextToolCallIndexByChoice := make(map[int]int)
+	sawClientOutput := false
+	sentFrame := false
 
 	usage, err := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
 		response, isStop := streamResponseGeminiChat2OpenAI(geminiResponse)
@@ -474,6 +499,15 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 		}
 
 		logger.LogDebug(c, "info.SendResponseCount = %d", info.SendResponseCount)
+		// Hold the stream back until the model produces something the client
+		// can render. Empty candidate frames would otherwise be flushed as a
+		// finished-but-empty turn; keeping the writer untouched lets the caller
+		// report an empty response and retry instead.
+		if !sawClientOutput && !hasClientVisibleDelta(response) {
+			return true
+		}
+		sawClientOutput = true
+
 		if info.SendResponseCount == 0 && (hasDelta || hasUpstreamFinish) {
 			// send first response
 			emptyResponse := helper.GenerateStartEmptyResponse(id, createAt, info.UpstreamModelName, nil)
@@ -501,6 +535,7 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 					logger.LogError(c, err.Error())
 				}
 			}
+			sentFrame = true
 		}
 
 		if hasDelta && !finishEmitted {
@@ -508,12 +543,14 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 			if err != nil {
 				logger.LogError(c, err.Error())
 			}
+			sentFrame = true
 		}
 		if hasUpstreamFinish && !finishEmitted {
 			if info.RelayFormat != types.RelayFormatClaude {
 				_ = handleStream(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason))
 				finishEmitted = true
 			}
+			sentFrame = true
 		}
 		return true
 	})
@@ -521,7 +558,26 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	if err != nil {
 		return usage, err
 	}
-
+	if !sentFrame {
+		// Nothing reached the client: the model answered with no content at all.
+		// Report it as an upstream error so the retry policy gets a chance to
+		// re-run the turn instead of handing back an empty completion. Retrying
+		// is bounded because an empty answer usually repeats within the same
+		// prompt.
+		if info.RetryIndex < maxGeminiEmptyResponseRetries {
+			return usage, types.NewOpenAIError(
+				errors.New("empty response from Gemini API"),
+				types.ErrorCodeEmptyResponse,
+				http.StatusInternalServerError,
+			)
+		}
+		return usage, types.NewOpenAIError(
+			errors.New("empty response from Gemini API after retries"),
+			types.ErrorCodeEmptyResponse,
+			http.StatusInternalServerError,
+			types.ErrOptionWithSkipRetry(),
+		)
+	}
 	if info.RelayFormat != types.RelayFormatClaude && info.SendResponseCount > 0 && !finishEmitted && !isGeminiDownstreamStop(c, info) {
 		_ = handleStream(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason))
 	}
