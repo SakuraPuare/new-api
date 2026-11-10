@@ -186,3 +186,18 @@ func TestGetRequestAutoGroupsFailsOpenWhenSubscriptionLookupFails(t *testing.T) 
 
 	assert.Equal(t, []string{"default", "paid", "paid-premium"}, groups)
 }
+
+func TestGetRequestAutoGroupsKeepsOriginalListWhenNothingAffordable(t *testing.T) {
+	configureAffordableAutoGroupsTest(t)
+	ctx := newRequestAutoGroupsContext()
+	common.SetContextKey(ctx, constant.ContextKeyUserQuota, 0)
+	common.SetContextKey(ctx, constant.ContextKeyUserId, 10)
+
+	// The user group `paid` has no free group in its usable set, so every group
+	// costs something. An empty list would surface as "auto groups is not
+	// enabled"; keeping the original list lets pre-consume report the truthful
+	// "insufficient user quota".
+	groups := GetRequestAutoGroups(ctx, "paid")
+
+	assert.Equal(t, []string{"default", "paid", "paid-premium"}, groups)
+}

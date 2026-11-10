@@ -179,6 +179,16 @@ func filterUnaffordableAutoGroups(c *gin.Context, userGroup string, groups []str
 		}
 		kept = append(kept, group)
 	}
+	if len(kept) == 0 {
+		// Nothing is affordable, so there is nothing to gain from filtering.
+		// Keep the original list: the request then fails in pre-consume with
+		// "insufficient user quota", which is the truthful reason, instead of
+		// the misleading "auto groups is not enabled" that an empty list
+		// produces. User groups that remove every free group from their usable
+		// set (group_special_usable_group "-:default") land here.
+		logger.LogDebug(c, "no affordable auto group for user group %s, keeping original list", userGroup)
+		return groups
+	}
 	return kept
 }
 
