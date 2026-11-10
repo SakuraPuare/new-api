@@ -1,11 +1,15 @@
 package relay
 
 import (
+	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/middleware"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -51,6 +55,48 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 		return nil
 	}
 	return service.PreConsumeBilling(c, priceData.QuotaToPreConsume, info)
+}
+
+// PrepareRequestBillingWithAutoFallback handles a real reservation shortage
+// before opening an upstream connection. Selection's capacity check cannot
+// predict a request's full reservation or concurrent quota consumption.
+func PrepareRequestBillingWithAutoFallback(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	for {
+		apiErr := PrepareRequestBilling(c, info)
+		if apiErr == nil || apiErr.GetErrorCode() != types.ErrorCodeInsufficientUserQuota || info.TokenGroup != "auto" || info.Billing != nil {
+			return apiErr
+		}
+		if _, pinned, _ := service.GetChannelConstraints(c).ResolvedPin(); pinned || service.RequestPolicy(c).SessionMode == "strict" {
+			return apiErr
+		}
+		groups := service.GetRequestAutoGroups(c, info.UserGroup)
+		index := slices.Index(groups, info.UsingGroup)
+		if index < 0 || index+1 >= len(groups) {
+			return apiErr
+		}
+		common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, index+1)
+		common.SetContextKey(c, constant.ContextKeyAutoGroupRetryIndex, 0)
+		channel, _, selectionErr := service.SelectChannelForRequest(c, info.OriginModelName, &service.RetryParam{
+			Ctx: c, TokenGroup: "auto", ModelName: info.OriginModelName, RequestPath: c.Request.URL.Path,
+			SkipAffinity: true,
+		})
+		if selectionErr != nil {
+			if selectionErr.Code == types.ErrorCodeInsufficientUserQuota || selectionErr.Code == types.ErrorCodeModelNotFound {
+				return apiErr
+			}
+			message := selectionErr.Message
+			if selectionErr.MessageID != "" {
+				message = i18n.T(c, selectionErr.MessageID, selectionErr.Params)
+			}
+			return types.NewErrorWithStatusCode(errors.New(message), selectionErr.Code, selectionErr.StatusCode, types.ErrOptionWithSkipRetry())
+		}
+		if setupErr := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName); setupErr != nil {
+			return setupErr
+		}
+		// Failed subscription attempts already roll back their token
+		// reservation synchronously. No successful session exists here.
+		info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
+	}
 }
 
 // RefundFailedRequestBilling applies the common final-failure policy after all

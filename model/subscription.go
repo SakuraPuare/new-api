@@ -894,6 +894,37 @@ func HasActiveUserSubscription(userId int) (bool, error) {
 	return count > 0, nil
 }
 
+// GetUserSubscriptionFunding reads funding capacity without reserving or
+// resetting quota. The same reset calculation runs inside pre-consume's lock.
+// A positive balance only establishes eligibility, not affordability of a
+// particular request's reservation.
+func GetUserSubscriptionFunding(userId int) (active, capacity, walletOverflow bool, err error) {
+	if userId <= 0 {
+		return false, false, false, errors.New("invalid userId")
+	}
+	now := common.GetTimestamp()
+	var subs []UserSubscription
+	if err = DB.Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
+		Order("end_time asc, id asc").Find(&subs).Error; err != nil {
+		return false, false, false, err
+	}
+	walletOverflow = true
+	for _, sub := range subs {
+		active = true
+		walletOverflow = walletOverflow && sub.AllowWalletOverflow
+		if capacity {
+			continue
+		}
+		plan, planErr := getSubscriptionPlanByIdTx(nil, sub.PlanId)
+		if planErr != nil {
+			return false, false, false, planErr
+		}
+		applyDueSubscriptionReset(&sub, plan, now)
+		capacity = capacity || sub.AmountTotal <= 0 || sub.AmountUsed < sub.AmountTotal
+	}
+	return active, capacity, walletOverflow, nil
+}
+
 // UserActiveSubscriptionsAllowWalletOverflow returns whether wallet balance may be used
 // after the user's subscription quota is exhausted. A single active subscription that
 // disallows wallet overflow (allow_wallet_overflow = false) blocks the fallback.
@@ -1280,11 +1311,18 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 	if tx == nil || sub == nil || plan == nil {
 		return errors.New("invalid reset args")
 	}
+	if applyDueSubscriptionReset(sub, plan, now) {
+		return tx.Save(sub).Error
+	}
+	return nil
+}
+
+func applyDueSubscriptionReset(sub *UserSubscription, plan *SubscriptionPlan, now int64) bool {
 	if sub.NextResetTime > 0 && sub.NextResetTime > now {
-		return nil
+		return false
 	}
 	if NormalizeResetPeriod(plan.QuotaResetPeriod) == SubscriptionResetNever {
-		return nil
+		return false
 	}
 	baseUnix := sub.LastResetTime
 	if baseUnix <= 0 {
@@ -1302,14 +1340,14 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 		if sub.NextResetTime == 0 && next > 0 {
 			sub.NextResetTime = next
 			sub.LastResetTime = base.Unix()
-			return tx.Save(sub).Error
+			return true
 		}
-		return nil
+		return false
 	}
 	sub.AmountUsed = 0
 	sub.LastResetTime = base.Unix()
 	sub.NextResetTime = next
-	return tx.Save(sub).Error
+	return true
 }
 
 // PreConsumeUserSubscription pre-consumes from any active subscription total quota.
@@ -1354,7 +1392,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
 			Order("end_time asc, id asc").
 			Find(&subs).Error; err != nil {
-			return errors.New("no active subscription")
+			return err
 		}
 		if len(subs) == 0 {
 			return errors.New("no active subscription")

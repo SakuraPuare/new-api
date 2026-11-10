@@ -27,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -40,6 +41,7 @@ var responsesWSTestUserSequence atomic.Int64
 
 func setupResponsesWSRequestTest(t *testing.T) (*model.User, *model.Token) {
 	t.Helper()
+	require.NoError(t, i18n.Init())
 	previousDB := model.DB
 	previousLogDB := model.LOG_DB
 	previousType := common.MainDatabaseType()
@@ -642,6 +644,81 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 	assert.Equal(t, 3000, token.UsedQuota)
 	assert.Equal(t, 97000, user.Quota)
 	assert.Equal(t, 3000, user.UsedQuota)
+}
+
+func TestAutoFundingTransportsFallbackBeforeUpstream(t *testing.T) {
+	const terminal = `{"type":"response.completed","response":{"id":"free-response","status":"completed","model":"gpt-4o","output":[],"usage":{"input_tokens":10,"output_tokens":1,"total_tokens":11}}}`
+	for _, transport := range []string{"http", "websocket"} {
+		t.Run(transport, func(t *testing.T) {
+			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, r *http.Request) {
+				assert.Equal(t, "Bearer upstream-first", r.Header.Get("Authorization"))
+				if _, _, err := ws.ReadMessage(); !assert.NoError(t, err) {
+					return
+				}
+				assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(terminal)))
+				_, _, _ = ws.ReadMessage()
+			}, terminal)
+			saved := config.GlobalConfig.ExportAllConfigs()
+			auto, usable := setting.AutoGroups2JsonString(), setting.UserUsableGroups2JSONString()
+			t.Cleanup(func() {
+				require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+				require.NoError(t, setting.UpdateAutoGroupsByJsonString(auto))
+				require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(usable))
+			})
+			common.RedisEnabled = false
+			operation_setting.GetQuotaSetting().EnableFreeModelPreConsume = false
+			operation_setting.GetChannelAffinitySetting().Enabled = false
+			require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["paid","default"]`))
+			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"auto":"Auto","paid":"Paid","default":"Free"}`))
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"group_ratio_setting.group_ratio": `{"paid":1,"default":0}`, "group_ratio_setting.group_group_ratio": `{}`}))
+			require.NoError(t, model.DB.AutoMigrate(&model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}))
+			plan := &model.SubscriptionPlan{Title: "transport funding", QuotaResetPeriod: model.SubscriptionResetNever}
+			require.NoError(t, model.DB.Create(plan).Error)
+			t.Cleanup(func() { model.InvalidateSubscriptionPlanCache(plan.Id) })
+			sub := &model.UserSubscription{UserId: fixture.user.Id, PlanId: plan.Id, Status: "active", StartTime: common.GetTimestamp() - 60, EndTime: common.GetTimestamp() + 3600, AmountTotal: 1000, AmountUsed: 999}
+			require.NoError(t, model.DB.Create(sub).Error)
+			require.NoError(t, model.DB.Model(fixture.user).Updates(map[string]any{"quota": 0, "setting": `{"billing_preference":"subscription_only"}`}).Error)
+			require.NoError(t, model.DB.Model(fixture.token).Updates(map[string]any{"group": "auto", "auto_groups": `["paid","default"]`, "cross_group_retry": true}).Error)
+			var paidCalls atomic.Int32
+			paidUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { paidCalls.Add(1); w.WriteHeader(500) }))
+			defer paidUpstream.Close()
+			paid := &model.Channel{Name: "unaffordable", Key: "paid-key", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "paid", Models: "ws-billing", BaseURL: &paidUpstream.URL}
+			paid.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+			require.NoError(t, model.DB.Create(paid).Error)
+			require.NoError(t, model.DB.Create(&model.Ability{ChannelId: paid.Id, Model: "ws-billing", Group: "paid", Enabled: true}).Error)
+			if transport == "websocket" {
+				require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"hello"}`)))
+				require.NoError(t, fixture.client.SetReadDeadline(time.Now().Add(3*time.Second)))
+				_, data, err := fixture.client.ReadMessage()
+				require.NoError(t, err)
+				assert.Contains(t, string(data), `"type":"response.completed"`)
+			} else {
+				req, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello","stream":true}`))
+				require.NoError(t, err)
+				req.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+				req.Header.Set("Content-Type", "application/json")
+				response, err := http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				data, err := io.ReadAll(response.Body)
+				response.Body.Close()
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusOK, response.StatusCode, string(data))
+				assert.Contains(t, string(data), `"type":"response.completed"`)
+			}
+			fixture.closeAndWait(t)
+			assert.Zero(t, paidCalls.Load(), "failed funding must not contact paid upstream")
+			var logs []model.Log
+			require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", fixture.user.Id, model.LogTypeConsume).Find(&logs).Error)
+			require.Len(t, logs, 1)
+			assert.Equal(t, fixture.channel.Id, logs[0].ChannelId)
+			assert.Equal(t, "default", logs[0].Group)
+			assert.Zero(t, logs[0].Quota)
+			require.NoError(t, model.DB.First(fixture.token, fixture.token.Id).Error)
+			assert.Equal(t, 3000, fixture.token.RemainQuota)
+			require.NoError(t, model.DB.First(sub, sub.Id).Error)
+			assert.EqualValues(t, 999, sub.AmountUsed)
+		})
+	}
 }
 
 // Both transports must reach the same upstream target with the same
