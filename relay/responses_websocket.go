@@ -325,26 +325,35 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		retry := &service.RetryParam{Ctx: c, TokenGroup: common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup), ModelName: modelName, RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0)}
 		for ; retry.GetRetry() <= common.RetryTimes; retry.IncreaseRetry() {
 			var channel *appmodel.Channel
+			retry.HasReservedFunding = info != nil && info.Billing != nil
 			channel, apiErr = selectResponsesWSChannel(c, modelName, retry)
 			if apiErr != nil {
 				return apiErr
 			}
-			service.AppendUsedChannel(c, channel.Id)
 			if info == nil {
 				info = relaycommon.GenRelayInfoResponses(c, &create.Request)
 				info.IsStream = true
 				info.SetRequestPluginIngress(ingressSteps, ingressRecord)
 				common.SetContextKey(c, appconstant.ContextKeyIsStream, true)
-				if apiErr = PrepareRequestBilling(c, info); apiErr != nil {
+				if apiErr = PrepareRequestBillingWithAutoFallback(c, info); apiErr != nil {
 					return apiErr
 				}
 				billingPrepared = true
+				// Funding fallback may have selected a later auto group.
+				if selectedID := common.GetContextKeyInt(c, appconstant.ContextKeyChannelId); selectedID != channel.Id {
+					var err error
+					channel, err = appmodel.CacheGetChannel(selectedID)
+					if err != nil {
+						return types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+					}
+				}
 			} else {
 				info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
 				if apiErr = service.PrepareTieredBillingForSelectedGroup(c, info); apiErr != nil {
 					return apiErr
 				}
 			}
+			service.AppendUsedChannel(c, channel.Id)
 			info.RetryIndex = retry.GetRetry()
 			policy.BeginAttempt(channel, info.UsingGroup)
 			var payload []byte

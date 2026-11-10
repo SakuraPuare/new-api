@@ -47,12 +47,14 @@ func AppendTaskPluginIdentityFilter(c *gin.Context, pluginKey string) {
 }
 
 type RetryParam struct {
-	Ctx          *gin.Context
-	TokenGroup   string
-	ModelName    string
-	RequestPath  string
-	Retry        *int
-	resetNextTry bool
+	Ctx                *gin.Context
+	TokenGroup         string
+	ModelName          string
+	RequestPath        string
+	Retry              *int
+	SkipAffinity       bool
+	HasReservedFunding bool
+	resetNextTry       bool
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -117,8 +119,16 @@ func (p *RetryParam) ResetRetryNextTry() {
 //	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
+	return cacheGetRandomSatisfiedChannel(param, &autoFundingCheck{checked: param.HasReservedFunding, funded: param.HasReservedFunding})
+}
+
+func cacheGetRandomSatisfiedChannel(param *RetryParam, funding *autoFundingCheck) (*model.Channel, string, error) {
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
+	if param.SkipAffinity {
+		affinityRetryOffset = 0
+		param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
+	}
 
 	if param.TokenGroup == "auto" {
 		userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
@@ -161,6 +171,16 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			if groupErr != nil {
 				lookupErr = groupErr
 			}
+			if groupErr == nil && candidate != nil {
+				allowed, fundingErr := funding.allows(param.Ctx, userGroup, autoGroup, param.ModelName)
+				if fundingErr != nil {
+					return nil, autoGroup, fundingErr
+				}
+				if !allowed {
+					funding.blocked = true
+					candidate = nil
+				}
+			}
 			if groupErr != nil || candidate == nil {
 				// Current group has no available channel for this model, try next group
 				// 当前分组没有该模型的可用渠道，尝试下一个分组
@@ -198,6 +218,9 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
 			}
 			return candidate, autoGroup, nil
+		}
+		if funding.blocked {
+			return nil, param.TokenGroup, autoFundingError(param.Ctx)
 		}
 		return nil, param.TokenGroup, lookupErr
 	}
@@ -328,9 +351,10 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	}
 
 	usingGroup := retry.TokenGroup
+	funding := &autoFundingCheck{checked: retry.HasReservedFunding, funded: retry.HasReservedFunding}
 	var channel *model.Channel
 	var selectGroup string
-	if retry.GetRetry() == 0 {
+	if retry.GetRetry() == 0 && !retry.SkipAffinity {
 		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
 			affinityUsable := false
 			preferred, err := model.CacheGetChannel(preferredChannelID)
@@ -343,6 +367,14 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 					for _, g := range GetRequestAutoGroups(c, userGroup) {
 						if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
+							allowed, fundingErr := funding.allows(c, userGroup, g, modelName)
+							if fundingErr != nil {
+								return nil, g, channelSelectBillingError(fundingErr)
+							}
+							if !allowed {
+								funding.blocked = true
+								continue
+							}
 							selectGroup = g
 							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
 							channel = preferred
@@ -362,6 +394,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				ClearCurrentChannelAffinityCache(c)
 			}
 			if !affinityUsable && RequestPolicy(c).SessionMode == "strict" {
+				if funding.blocked {
+					return nil, "", channelSelectBillingError(autoFundingError(c))
+				}
 				return nil, "", &ChannelSelectError{StatusCode: http.StatusServiceUnavailable, Message: "strict_session_binding_unavailable"}
 			}
 		}
@@ -370,7 +405,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	if channel == nil {
 		var err error
 		var configured bool
-		channel, selectGroup, err = CacheGetRandomSatisfiedChannel(retry)
+		channel, selectGroup, err = cacheGetRandomSatisfiedChannel(retry, funding)
 		if channel == nil && err == nil {
 			groups := []string{usingGroup}
 			if usingGroup == "auto" {
@@ -379,6 +414,10 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			configured, err = model.IsModelConfiguredForGroups(groups, modelName)
 		}
 		if err != nil {
+			var apiErr *types.NewAPIError
+			if errors.As(err, &apiErr) {
+				return nil, selectGroup, channelSelectBillingError(apiErr)
+			}
 			showGroup := usingGroup
 			if usingGroup == "auto" {
 				showGroup = fmt.Sprintf("auto(%s)", selectGroup)
@@ -407,6 +446,10 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		}
 	}
 	return channel, selectGroup, nil
+}
+
+func channelSelectBillingError(err *types.NewAPIError) *ChannelSelectError {
+	return &ChannelSelectError{StatusCode: err.StatusCode, Code: err.GetErrorCode(), Message: err.Error()}
 }
 
 // Origin-task pins report a fixed code so task polling can tell a retired
