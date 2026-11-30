@@ -22,28 +22,68 @@ import { initReactI18next } from 'react-i18next'
 
 import { convertDetectedLanguage } from './languages'
 import en from './locales/en.json'
-import fr from './locales/fr.json'
-import ja from './locales/ja.json'
-import ru from './locales/ru.json'
-import vi from './locales/vi.json'
-import zhTW from './locales/zh-TW.json'
 import zhCN from './locales/zh.json'
 
-export const resources = {
-  en,
-  zhCN,
-  fr,
-  ru,
-  ja,
-  vi,
-  zhTW,
-} as const
+/**
+ * Only the fallback and the primary audience ship inside the entry chunk.
+ * The remaining languages are separate chunks fetched the first time one is
+ * selected: seven locale files inline cost 4.6 MB of JavaScript (0.83 MB
+ * brotli) on the entry chunk, and a visitor never needs more than one.
+ *
+ * `en` and `zhCN` stay bundled so neither audience pays a round trip — or sees
+ * a flash of the wrong language — before the first paint.
+ */
+const LAZY_LOCALES: Record<
+  string,
+  () => Promise<{ default: Record<string, Record<string, string>> }>
+> = {
+  fr: () => import('./locales/fr.json'),
+  ja: () => import('./locales/ja.json'),
+  ru: () => import('./locales/ru.json'),
+  vi: () => import('./locales/vi.json'),
+  zhTW: () => import('./locales/zh-TW.json'),
+}
+
+const lazyLocaleBackend = {
+  type: 'backend' as const,
+  init() {
+    // No configuration: the loaders are a static map.
+  },
+  read(
+    language: string,
+    namespace: string,
+    callback: (error: Error | null, data: unknown) => void
+  ) {
+    const load = LAZY_LOCALES[language]
+    if (!load) {
+      callback(null, {})
+      return
+    }
+    void (async () => {
+      try {
+        const bundle = (await load()).default
+        callback(null, bundle[namespace] ?? bundle)
+      } catch (error) {
+        callback(
+          error instanceof Error ? error : new Error(String(error)),
+          false as never
+        )
+      }
+    })()
+  },
+}
+
+const resources = { en, zhCN }
 
 i18n
   .use(LanguageDetector)
+  .use(lazyLocaleBackend)
   .use(initReactI18next)
   .init({
     resources,
+    // Bundled `en`/`zhCN` coexist with backend-loaded languages; without this
+    // i18next treats `resources` as complete and never calls the backend.
+    partialBundledLanguages: true,
     fallbackLng: 'en',
     supportedLngs: ['en', 'zhCN', 'fr', 'ru', 'ja', 'vi', 'zhTW'],
     load: 'currentOnly',
@@ -61,4 +101,5 @@ i18n
     },
   })
 
+export { resources }
 export default i18n
