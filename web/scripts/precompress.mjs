@@ -27,6 +27,7 @@ For commercial licensing, please contact support@quantumnous.com
  */
 import { readdir, readFile, writeFile } from 'node:fs/promises'
 import { join, extname, sep } from 'node:path'
+import { createHash } from 'node:crypto'
 import { brotliCompressSync, constants } from 'node:zlib'
 
 const DIST = join(import.meta.dirname, '..', 'dist')
@@ -81,3 +82,48 @@ for await (const file of walk(DIST)) {
 console.log(
   `precompress: ${written} files, ${rawBytes} -> ${compressedBytes} bytes`
 )
+
+// The chunk names hash the *source*, not the compressed bytes, and the server
+// marks /static/ immutable for a year. So changing a compression parameter
+// rewrites every .br under an unchanged URL, and Cloudflare keeps serving the
+// previous bytes for a year — the new build is unreachable. index.html is the
+// one asset served no-cache, so it is where a build stamp can travel: append
+// the compressed bytes' hash to each /static/ reference and the next deploy
+// lands on fresh URLs. Cost is one extra cache entry per build; the old ones
+// simply fall out of use.
+const INDEX_HTML = join(DIST, 'index.html')
+let html = await readFile(INDEX_HTML, 'utf8')
+const stampOf = (body) =>
+  createHash('sha256').update(body).digest('hex').slice(0, 8)
+
+const refs = new Set(
+  Array.from(html.matchAll(/"(\/static\/[^"]+)"/g), (match) => match[1])
+)
+let stamped = 0
+for (const ref of refs) {
+  let body
+  try {
+    body = await readFile(`${join(DIST, ref)}.br`)
+  } catch {
+    continue
+  }
+  html = html.split(`"${ref}"`).join(`"${ref}?v=${stampOf(body)}"`)
+  stamped += 1
+}
+await writeFile(INDEX_HTML, html)
+
+// index.html itself was compressed before the rewrite, so refresh its sibling.
+const indexRaw = Buffer.from(html, 'utf8')
+if (indexRaw.length >= MIN_BYTES) {
+  await writeFile(
+    `${INDEX_HTML}.br`,
+    brotliCompressSync(indexRaw, {
+      params: {
+        [constants.BROTLI_PARAM_QUALITY]: 11,
+        [constants.BROTLI_PARAM_SIZE_HINT]: indexRaw.length,
+      },
+    })
+  )
+}
+
+console.log(`precompress: stamped ${stamped} index.html references`)
