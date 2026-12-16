@@ -91,18 +91,15 @@ func buildClaudeUsageFromOpenAIUsage(oaiUsage *dto.Usage) *dto.ClaudeUsage {
 }
 
 func clientVisibleClaudeStreamUsage(state *convmeta.ClaudeConvertInfo, incoming *dto.Usage) *dto.ClaudeUsage {
-	prior := buildClaudeUsageFromOpenAIUsage(state.Usage)
-	converted := buildClaudeUsageFromOpenAIUsage(incoming)
 	if incoming != nil {
 		state.Usage = dto.MergeUsageNonZero(state.Usage, incoming)
 	}
-	if prior == nil {
-		return converted
-	}
-	if converted == nil {
-		return prior
-	}
-	return dto.MergeClaudeUsageNonZero(prior, converted)
+	// Convert the merged OpenAI-style snapshot so prompt_tokens and
+	// cached/creation details always come from the same frame. Merging two
+	// independently converted Claude usages lets a later prompt-only frame
+	// overwrite input_tokens while keeping the earlier cache_read, which
+	// makes a client sum input + cache and report up to 2x context.
+	return buildClaudeUsageFromOpenAIUsage(state.Usage)
 }
 
 func NormalizeCacheCreationSplit(totalTokens int, tokens5m int, tokens1h int) (int, int) {
@@ -199,6 +196,15 @@ func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamRespon
 			}
 			state.Usage = dto.MergeUsageNonZero(state.Usage, openAIResponse.Usage)
 		}
+		// OpenAI prompt totals include prompt cache reads and may still be
+		// revised or split on a later chunk. Anthropic clients merge
+		// message_delta with `delta.input_tokens || start.input_tokens`, so a
+		// non-zero total here survives when the authoritative delta has
+		// input_tokens=0 (fully cached) and then gets cache_read added on top:
+		// exact 2x context, triggering Claude Code auto-compaction early.
+		// Withhold input_tokens on message_start and let message_delta carry
+		// the final fresh/cached split.
+		startUsage.InputTokens = 0
 		msg := &dto.ClaudeMediaMessage{
 			Id:    openAIResponse.Id,
 			Model: openAIResponse.Model,

@@ -127,7 +127,7 @@ func TestGeminiChatStreamHandlerClaudeFirstFrameUsesUpstreamUsage(t *testing.T) 
 	}
 
 	require.NotNil(t, startUsage)
-	require.Equal(t, 3868, startUsage.InputTokens)
+	require.Equal(t, 0, startUsage.InputTokens)
 	require.NotNil(t, startUsage.BillingUsage)
 	require.Equal(t, dto.BillingUsageSourceGeminiChat, startUsage.BillingUsage.Source)
 	require.Equal(t, dto.BillingUsageSemanticGemini, startUsage.BillingUsage.Semantic)

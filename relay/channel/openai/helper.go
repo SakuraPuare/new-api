@@ -100,7 +100,8 @@ func handleClaudeFormat(c *gin.Context, data string, info *relaycommon.RelayInfo
 	}
 
 	if streamResponse.Usage != nil {
-		info.EnsureClaudeConvertInfo().Usage = streamResponse.Usage
+		convertInfo := info.EnsureClaudeConvertInfo()
+		convertInfo.Usage = dto.MergeUsageNonZero(convertInfo.Usage, streamResponse.Usage)
 	}
 	result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, &streamResponse)
 	if err != nil {

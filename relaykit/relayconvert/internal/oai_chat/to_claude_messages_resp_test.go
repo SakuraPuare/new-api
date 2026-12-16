@@ -229,7 +229,7 @@ func TestStreamResponseOpenAI2ClaudeClosesTextThinkingAndToolBlocks(t *testing.T
 	assert.Equal(t, "message_stop", finishResponses[2].Type)
 }
 
-func TestStreamResponseOpenAI2ClaudeFirstFrameUsesUpstreamUsageWhenPresent(t *testing.T) {
+func TestStreamResponseOpenAI2ClaudeFirstFrameWithholdsInputTokensWhenUsagePresent(t *testing.T) {
 	info := &convmeta.Values{
 		EstimatePromptTokens: 32,
 		SendResponseCount:    1,
@@ -248,7 +248,7 @@ func TestStreamResponseOpenAI2ClaudeFirstFrameUsesUpstreamUsageWhenPresent(t *te
 	require.Equal(t, "message_start", responses[0].Type)
 	require.NotNil(t, responses[0].Message)
 	require.NotNil(t, responses[0].Message.Usage)
-	assert.Equal(t, 29, responses[0].Message.Usage.InputTokens)
+	assert.Equal(t, 0, responses[0].Message.Usage.InputTokens)
 }
 
 func TestStreamResponseOpenAI2ClaudeMessageDeltaCorrectsEstimatedFirstFrame(t *testing.T) {
@@ -268,7 +268,7 @@ func TestStreamResponseOpenAI2ClaudeMessageDeltaCorrectsEstimatedFirstFrame(t *t
 	require.NotEmpty(t, first)
 	require.Equal(t, "message_start", first[0].Type)
 	require.NotNil(t, first[0].Message.Usage)
-	assert.Equal(t, 32, first[0].Message.Usage.InputTokens)
+	assert.Equal(t, 0, first[0].Message.Usage.InputTokens)
 
 	info.SendResponseCount = 2
 	finish := StreamResponseOpenAI2Claude(&dto.ChatCompletionsStreamResponse{
@@ -292,7 +292,7 @@ func TestStreamResponseOpenAI2ClaudeMessageDeltaCorrectsEstimatedFirstFrame(t *t
 	assert.Equal(t, 4, delta.Usage.OutputTokens)
 }
 
-func TestStreamResponseOpenAI2ClaudeMessageDeltaDoesNotZeroFirstFrameCache(t *testing.T) {
+func TestStreamResponseOpenAI2ClaudeMessageDeltaDoesNotDoubleCountCache(t *testing.T) {
 	info := &convmeta.Values{
 		EstimatePromptTokens: 8,
 		SendResponseCount:    1,
@@ -317,6 +317,7 @@ func TestStreamResponseOpenAI2ClaudeMessageDeltaDoesNotZeroFirstFrameCache(t *te
 	}, info)
 	require.Equal(t, "message_start", first[0].Type)
 	require.NotNil(t, first[0].Message.Usage)
+	assert.Equal(t, 0, first[0].Message.Usage.InputTokens)
 	assert.Equal(t, 20, first[0].Message.Usage.CacheReadInputTokens)
 	assert.Equal(t, 10, first[0].Message.Usage.CacheCreationInputTokens)
 
@@ -327,7 +328,7 @@ func TestStreamResponseOpenAI2ClaudeMessageDeltaDoesNotZeroFirstFrameCache(t *te
 		Choices: []dto.ChatCompletionsStreamResponseChoice{{
 			FinishReason: ptr("stop"),
 		}},
-		Usage: &dto.Usage{PromptTokens: 29, CompletionTokens: 4, TotalTokens: 33},
+		Usage: &dto.Usage{PromptTokens: 40, CompletionTokens: 4, TotalTokens: 44},
 	}, info)
 	var delta *dto.ClaudeResponse
 	for _, resp := range finish {
@@ -338,9 +339,62 @@ func TestStreamResponseOpenAI2ClaudeMessageDeltaDoesNotZeroFirstFrameCache(t *te
 	}
 	require.NotNil(t, delta)
 	require.NotNil(t, delta.Usage)
-	assert.Equal(t, 29, delta.Usage.InputTokens)
+	assert.Equal(t, 10, delta.Usage.InputTokens)
 	assert.Equal(t, 20, delta.Usage.CacheReadInputTokens)
 	assert.Equal(t, 10, delta.Usage.CacheCreationInputTokens)
+	assert.Equal(t, 4, delta.Usage.OutputTokens)
+}
+
+func TestStreamResponseOpenAI2ClaudeFullyCachedPromptDoesNotDoubleContext(t *testing.T) {
+	info := &convmeta.Values{
+		EstimatePromptTokens: 12032,
+		SendResponseCount:    1,
+		ClaudeConvertInfo:    &convmeta.ClaudeConvertInfo{LastMessagesType: convmeta.LastMessageTypeNone},
+	}
+
+	first := StreamResponseOpenAI2Claude(&dto.ChatCompletionsStreamResponse{
+		Id:    "chatcmpl_1",
+		Model: "gpt-test",
+		Choices: []dto.ChatCompletionsStreamResponseChoice{{
+			Delta: dto.ChatCompletionsStreamResponseChoiceDelta{Content: ptr("hello")},
+		}},
+		Usage: &dto.Usage{PromptTokens: 12032, TotalTokens: 12032},
+	}, info)
+	require.Equal(t, "message_start", first[0].Type)
+	require.NotNil(t, first[0].Message.Usage)
+	assert.Equal(t, 0, first[0].Message.Usage.InputTokens)
+
+	info.SendResponseCount = 2
+	finish := StreamResponseOpenAI2Claude(&dto.ChatCompletionsStreamResponse{
+		Id:    "chatcmpl_1",
+		Model: "gpt-test",
+		Choices: []dto.ChatCompletionsStreamResponseChoice{{
+			FinishReason: ptr("stop"),
+		}},
+		Usage: &dto.Usage{
+			CompletionTokens: 4,
+			TotalTokens:      4,
+			PromptTokensDetails: dto.InputTokenDetails{
+				CachedTokens: 12032,
+			},
+		},
+	}, info)
+	var delta *dto.ClaudeResponse
+	for _, resp := range finish {
+		if resp.Type == "message_delta" {
+			delta = resp
+			break
+		}
+	}
+	require.NotNil(t, delta)
+	require.NotNil(t, delta.Usage)
+	assert.Equal(t, 0, delta.Usage.InputTokens)
+	assert.Equal(t, 12032, delta.Usage.CacheReadInputTokens)
+	mergedInputTokens := delta.Usage.InputTokens
+	if mergedInputTokens == 0 {
+		mergedInputTokens = first[0].Message.Usage.InputTokens
+	}
+	assert.Equal(t, 12032, mergedInputTokens+delta.Usage.CacheReadInputTokens)
 }
 
 func TestStreamResponseOpenAI2ClaudeGeminiBillingUsageOnStartAndDelta(t *testing.T) {
@@ -371,7 +425,7 @@ func TestStreamResponseOpenAI2ClaudeGeminiBillingUsageOnStartAndDelta(t *testing
 	require.Equal(t, "message_start", first[0].Type)
 	require.NotNil(t, first[0].Message)
 	require.NotNil(t, first[0].Message.Usage)
-	assert.Equal(t, 3868, first[0].Message.Usage.InputTokens)
+	assert.Equal(t, 0, first[0].Message.Usage.InputTokens)
 	require.NotNil(t, first[0].Message.Usage.BillingUsage)
 	assert.Equal(t, dto.BillingUsageSourceGeminiChat, first[0].Message.Usage.BillingUsage.Source)
 	assert.Equal(t, dto.BillingUsageSemanticGemini, first[0].Message.Usage.BillingUsage.Semantic)
