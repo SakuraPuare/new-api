@@ -93,6 +93,41 @@ func HandleStreamFormat(c *gin.Context, info *relaycommon.RelayInfo, data string
 	return nil
 }
 
+// deferClaudeTerminalForIntermediateChunk clears finish_reason on a chunk that
+// is known to be followed by another chunk. Some OpenAI-compatible upstreams
+// emit finish_reason on a partial-usage frame and then send a trailing full
+// usage snapshot; converting the intermediate frame as terminal would emit
+// message_delta/message_stop with partial usage and drop the authoritative
+// snapshot. Keep the finish reason on the conversion state for the real
+// terminal frame.
+func deferClaudeTerminalForIntermediateChunk(data string, info *relaycommon.RelayInfo) string {
+	if info == nil || info.RelayFormat != types.RelayFormatClaude {
+		return data
+	}
+	var chunk dto.ChatCompletionsStreamResponse
+	if err := common.UnmarshalJsonStr(data, &chunk); err != nil {
+		return data
+	}
+	changed := false
+	for i := range chunk.Choices {
+		finishReason := chunk.Choices[i].FinishReason
+		if finishReason == nil || *finishReason == "" {
+			continue
+		}
+		info.EnsureClaudeConvertInfo().FinishReason = *finishReason
+		chunk.Choices[i].FinishReason = nil
+		changed = true
+	}
+	if !changed {
+		return data
+	}
+	encoded, err := common.Marshal(chunk)
+	if err != nil {
+		return data
+	}
+	return string(encoded)
+}
+
 func handleClaudeFormat(c *gin.Context, data string, info *relaycommon.RelayInfo) error {
 	var streamResponse dto.ChatCompletionsStreamResponse
 	if err := common.Unmarshal(common.StringToByteSlice(data), &streamResponse); err != nil {
@@ -271,7 +306,8 @@ func HandleFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, lastStream
 			return
 		}
 
-		info.ClaudeConvertInfo.Usage = usage
+		convertInfo := info.EnsureClaudeConvertInfo()
+		convertInfo.Usage = dto.MergeUsageNonZero(convertInfo.Usage, usage)
 
 		result, err := service.ConvertStreamResponse(c, info, types.RelayFormatClaude, &streamResponse)
 		if err != nil {

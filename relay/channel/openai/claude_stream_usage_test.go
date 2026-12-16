@@ -89,6 +89,7 @@ func TestOaiStreamHandlerClaudeClientDoesNotDoubleCountCacheOnPartialUsageChunks
 	// message_delta carries the accurate split from the merged snapshots.
 	assert.Equal(t, 66, deltaUsage.InputTokens)
 	assert.Equal(t, 11968, deltaUsage.CacheReadInputTokens)
+	assert.Equal(t, 8, deltaUsage.OutputTokens)
 	// Anthropic clients merge the two frames; the result must be the real
 	// context size, not input + cached = 2x.
 	mergedInputTokens := deltaUsage.InputTokens
